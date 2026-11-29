@@ -1,0 +1,6 @@
+*.exe
+*.obj
+*.pdb
+*.ilk
+csopesy-log.txt
+csopesy-backing-store.txt
