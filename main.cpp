@@ -14,7 +14,9 @@
 #include <random>
 #include <ctime>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <filesystem>
 
 #ifdef _WIN32
@@ -39,7 +41,14 @@ const string WHITE = "\033[97m";
 const string DIVIDER = "------------------------------------------";
 
 const string DEVELOPERS = "Justin David, Kryster Limpin, Railey Singson";
-const string LAST_UPDATED = "10-28-2026";
+const string LAST_UPDATED = "12-01-2026";
+
+// where the pages that are not in main memory are saved
+const string BACKING_FILE = "csopesy-backing-store.txt";
+
+// every process starts with a 64 byte symbol table segment for its variables
+const int SYMBOL_TABLE_BYTES = 64;
+const int MAX_VARIABLES = 32;
 
 // Settings loaded from config.txt
 struct Config {
@@ -47,9 +56,15 @@ struct Config {
     string scheduler = "rr";
     long long quantum = 5;
     long long batchFreq = 1;
-    long long minIns = 1000;
-    long long maxIns = 2000;
+    long long minIns = 50;
+    long long maxIns = 100;
     long long delay = 0;
+
+    // memory settings
+    long long maxOverallMem = 16384;
+    long long memPerFrame = 256;
+    long long minMemPerProc = 256;
+    long long maxMemPerProc = 4096;
 };
 
 // One instruction that a process can run
@@ -60,25 +75,38 @@ struct Instruction {
     int repeats = 0;           // only used by FOR
 };
 
+// One slot of the main memory. pid is -1 when the frame is free.
+struct Frame {
+    int pid = -1;
+    int page = -1;
+    long long stamp = 0;  // last time this frame was used, for the replacement
+};
+
 // A process and everything it needs while running
 struct Process {
     string name;
     int id = 0;
     string createdAt;
     string finishedAt;
-    vector<Instruction> code;    // FOR loops are already unrolled here
-    int pc = 0;                  // the current instruction line
-    map<string, uint16_t> vars;  // the process memory
-    vector<string> logs;         // output of PRINT
-    int core = -1;               // -1 means it's not on a core
+    vector<Instruction> code;  // FOR loops are already unrolled here
+    int pc = 0;                // the current instruction line
+    vector<string> logs;       // output of PRINT
+    int core = -1;             // -1 means it's not on a core
     bool finished = false;
-    long long wakeTick = 0;      // tick when a sleeping process can run again
-    long long delayLeft = 0;     // busy waiting ticks before the next instruction
+    long long wakeTick = 0;  // tick when a sleeping process can run again
+    long long delayLeft = 0; // busy waiting ticks before the next instruction
+
+    // memory of this process
+    long long memSize = 0;      // bytes the process asked for
+    int pageCount = 0;          // memSize / mem-per-frame
+    vector<int> pageTable;      // page number -> frame number, -1 if not in memory
+    map<string, int> vars;      // variable name -> slot in the symbol table
 };
 
 Config config;
 mutex mtx;                    // guards everything below
 vector<Process*> processes;   // every process ever made
+map<int, Process*> byId;      // id -> process, for the memory manager
 deque<Process*> readyQueue;
 vector<Process*> sleeping;
 vector<Process*> cores;       // what each core is running, nullptr if idle
@@ -87,6 +115,18 @@ long long cpuTicks = 0;
 bool generating = false;
 int nextId = 1;
 int nextBatchNum = 1;
+
+// the main memory and the backing store
+vector<uint8_t> physical;                   // every frame, one after the other
+vector<Frame> frames;                       // says which page each frame holds
+map<string, vector<uint8_t>> backingStore;  // pages saved in csopesy-backing-store.txt
+long long frameClock = 0;
+long long pagesIn = 0;
+long long pagesOut = 0;
+
+// cpu tick counters for vmstat
+long long idleTicks = 0;
+long long activeTicks = 0;
 
 atomic<bool> running(true);
 bool initialized = false;
@@ -124,6 +164,20 @@ string paint(const string& text, const string& color, bool useColor = true) {
 string padRight(string text, size_t width) {
     if (text.size() < width) text += string(width - text.size(), ' ');
     return text;
+}
+
+// Turns one byte into two hex digits
+string hexByte(uint8_t b) {
+    char buf[4];
+    snprintf(buf, sizeof(buf), "%02x", b);
+    return buf;
+}
+
+// Turns a number into a 0x hex address, like 0x500
+string hexAddr(int addr) {
+    stringstream ss;
+    ss << "0x" << uppercase << hex << addr;
+    return ss.str();
 }
 
 // Turns on color support in the Windows console
@@ -166,6 +220,12 @@ void printHeader() {
     cout << paint(DIVIDER, GRAY) << "\n\n";
 }
 
+// Memory sizes must be a power of 2 between 64 bytes and 65536 bytes
+bool validMemSize(long long size) {
+    if (size < 64 || size > 65536) return false;
+    return (size & (size - 1)) == 0;
+}
+
 // Reads config.txt, returns false if the file is missing
 bool loadConfig() {
     ifstream file("config.txt");
@@ -183,6 +243,10 @@ bool loadConfig() {
         else if (key == "min-ins") config.minIns = stoll(value);
         else if (key == "max-ins") config.maxIns = stoll(value);
         else if (key == "delay-per-exec" || key == "delays-per-exec") config.delay = stoll(value);
+        else if (key == "max-overall-mem") config.maxOverallMem = stoll(value);
+        else if (key == "mem-per-frame") config.memPerFrame = stoll(value);
+        else if (key == "min-mem-per-proc") config.minMemPerProc = stoll(value);
+        else if (key == "max-mem-per-proc") config.maxMemPerProc = stoll(value);
     }
 
     // keep the values in their allowed ranges
@@ -193,8 +257,21 @@ bool loadConfig() {
     if (config.minIns < 1) config.minIns = 1;
     if (config.maxIns < config.minIns) config.maxIns = config.minIns;
     if (config.delay < 0) config.delay = 0;
+
+    // memory values are powers of 2, so a bad one goes back to the default
+    if (!validMemSize(config.maxOverallMem)) config.maxOverallMem = 16384;
+    if (!validMemSize(config.memPerFrame)) config.memPerFrame = 256;
+    if (!validMemSize(config.minMemPerProc)) config.minMemPerProc = 256;
+    if (!validMemSize(config.maxMemPerProc)) config.maxMemPerProc = 4096;
+    if (config.minMemPerProc < 64) config.minMemPerProc = 64;
+    if (config.maxMemPerProc < config.minMemPerProc) config.maxMemPerProc = config.minMemPerProc;
+    if (config.memPerFrame > config.maxOverallMem) config.memPerFrame = config.maxOverallMem;
     return true;
 }
+
+//--------------------------------------------------------------------------
+// memory manager
+//--------------------------------------------------------------------------
 
 // Finds a process by name, nullptr if it doesn't exist
 Process* findProcess(const string& name) {
@@ -202,6 +279,163 @@ Process* findProcess(const string& name) {
         if (p->name == name) return p;
     return nullptr;
 }
+
+// Name of one page inside the backing store
+string pageKey(Process* p, int page) {
+    return p->name + ":page" + to_string(page);
+}
+
+// Saves every page of the backing store to csopesy-backing-store.txt
+void saveBackingStore() {
+    ofstream out(BACKING_FILE);
+    out << "csopesy backing store\n";
+    out << "page size: " << config.memPerFrame << " bytes\n";
+    out << "pages: " << backingStore.size() << "\n";
+    for (map<string, vector<uint8_t>>::iterator it = backingStore.begin(); it != backingStore.end(); ++it) {
+        out << it->first << " |";
+        for (uint8_t b : it->second) out << " " << hexByte(b);
+        out << "\n";
+    }
+}
+
+// Finds the frame a page is in, -1 if the page is not in memory
+int residentFrame(Process* p, int page) {
+    if (page < 0 || page >= p->pageCount) return -1;
+    int f = p->pageTable[page];
+    if (f < 0) return -1;
+    // the frame may have been taken by another process since
+    if (frames[f].pid != p->id || frames[f].page != page) return -1;
+    return f;
+}
+
+// Picks a frame for a new page, evicting the least recently used one
+int pickFrame() {
+    for (int f = 0; f < (int)frames.size(); f++)
+        if (frames[f].pid == -1) return f;
+
+    // no free frame, so take the one that has not been used for the longest time
+    int victim = 0;
+    for (int f = 1; f < (int)frames.size(); f++)
+        if (frames[f].stamp < frames[victim].stamp) victim = f;
+
+    // copy the victim back to the backing store
+    Process* owner = byId[frames[victim].pid];
+    if (owner != nullptr) {
+        vector<uint8_t> bytes(physical.begin() + victim * config.memPerFrame,
+                              physical.begin() + (victim + 1) * config.memPerFrame);
+        backingStore[pageKey(owner, frames[victim].page)] = bytes;
+        owner->pageTable[frames[victim].page] = -1;
+    }
+    pagesOut++;
+    return victim;
+}
+
+// Brings a page from the backing store into a frame
+int pageFault(Process* p, int page) {
+    int f = pickFrame();
+    vector<uint8_t>& bytes = backingStore[pageKey(p, page)];
+    bytes.resize(config.memPerFrame, 0);
+
+    copy(bytes.begin(), bytes.end(), physical.begin() + f * config.memPerFrame);
+    frames[f].pid = p->id;
+    frames[f].page = page;
+    frames[f].stamp = ++frameClock;
+    p->pageTable[page] = f;
+    pagesIn++;
+    saveBackingStore();
+    return f;
+}
+
+// Reads one byte from the memory of a process, false if the address is invalid
+bool memRead(Process* p, int addr, uint8_t& out) {
+    if (addr < 0 || addr >= p->memSize) return false;
+    int page = addr / (int)config.memPerFrame;
+    int f = residentFrame(p, page);
+    if (f < 0) f = pageFault(p, page);
+    if (f < 0) return false;
+    out = physical[f * config.memPerFrame + addr % config.memPerFrame];
+    return true;
+}
+
+// Writes one byte to the memory of a process, false if the address is invalid
+bool memWrite(Process* p, int addr, uint8_t value) {
+    if (addr < 0 || addr >= p->memSize) return false;
+    int page = addr / (int)config.memPerFrame;
+    int f = residentFrame(p, page);
+    if (f < 0) f = pageFault(p, page);
+    if (f < 0) return false;
+    physical[f * config.memPerFrame + addr % config.memPerFrame] = value;
+    return true;
+}
+
+// Reads a uint16 (two bytes, low byte first) from the memory of a process
+bool memRead16(Process* p, int addr, uint16_t& out) {
+    uint8_t lo = 0, hi = 0;
+    if (!memRead(p, addr, lo)) return false;
+    if (!memRead(p, addr + 1, hi)) return false;
+    out = (uint16_t)(lo | (hi << 8));
+    return true;
+}
+
+// Writes a uint16 (two bytes, low byte first) to the memory of a process
+bool memWrite16(Process* p, int addr, uint16_t value) {
+    if (!memWrite(p, addr, (uint8_t)(value & 0xFF))) return false;
+    return memWrite(p, addr + 1, (uint8_t)(value >> 8));
+}
+
+// Gives the frames and the backing store pages of a process back to the system
+void freeProcessMemory(Process* p) {
+    for (int f = 0; f < (int)frames.size(); f++) {
+        if (frames[f].pid == p->id) {
+            frames[f].pid = -1;
+            frames[f].page = -1;
+            frames[f].stamp = 0;
+        }
+    }
+    for (int i = 0; i < p->pageCount; i++) backingStore.erase(pageKey(p, i));
+    saveBackingStore();
+}
+
+// Finds the slot of a variable, or takes the next free one
+int varSlot(Process* p, const string& name) {
+    map<string, int>::iterator it = p->vars.find(name);
+    if (it != p->vars.end()) return it->second;
+    // the symbol table only has room for 32 variables
+    if ((int)p->vars.size() >= MAX_VARIABLES) return -1;
+    int slot = (int)p->vars.size();
+    p->vars[name] = slot;
+    return slot;
+}
+
+// Gives a variable a new value. Variables live in the symbol table of the process
+bool setVar(Process* p, const string& name, long long value) {
+    int slot = varSlot(p, name);
+    if (slot < 0) return true;  // no more room, the declaration is ignored
+    return memWrite16(p, slot * 2, clamp16(value));
+}
+
+// Reads a variable, 0 if it was not declared yet
+bool getVar(Process* p, const string& name, long long& out) {
+    int slot = varSlot(p, name);
+    if (slot < 0) { out = 0; return true; }
+    uint16_t value = 0;
+    if (!memRead16(p, slot * 2, value)) return false;
+    out = value;
+    return true;
+}
+
+// Reads a variable or a plain number
+bool readOperand(Process* p, const string& s, long long& out) {
+    if (!s.empty() && isdigit((unsigned char)s[0])) {
+        out = stoll(s);
+        return true;
+    }
+    return getVar(p, s, out);
+}
+
+//--------------------------------------------------------------------------
+// processes
+//--------------------------------------------------------------------------
 
 // Makes a random instruction, FOR loops can nest up to 3 deep
 Instruction randomInstruction(const string& procName, int depth) {
@@ -244,8 +478,15 @@ void flatten(const Instruction& ins, vector<Instruction>& out) {
     }
 }
 
+// Rolls a memory size for a new dummy process
+long long randMemSize() {
+    int steps = 0;
+    for (long long m = config.minMemPerProc; m <= config.maxMemPerProc; m *= 2) steps++;
+    return config.minMemPerProc * (1LL << randRange(0, steps - 1));
+}
+
 // Creates a process with random instructions and puts it in the ready queue
-Process* createProcess(const string& name) {
+Process* createProcess(const string& name, long long memSize) {
     Process* p = new Process();
     p->name = name;
     p->id = nextId++;
@@ -257,7 +498,16 @@ Process* createProcess(const string& name) {
         flatten(randomInstruction(name, 0), p->code);
     p->code.resize((size_t)count);  // cut off extra lines from the last loop
 
+    // give the process its memory, all of its pages start in the backing store
+    p->memSize = memSize;
+    p->pageCount = (int)(memSize / config.memPerFrame);
+    p->pageTable.assign(p->pageCount, -1);
+    for (int i = 0; i < p->pageCount; i++)
+        backingStore[pageKey(p, i)] = vector<uint8_t>(config.memPerFrame, 0);
+    saveBackingStore();
+
     processes.push_back(p);
+    byId[p->id] = p;
     readyQueue.push_back(p);
     return p;
 }
@@ -271,12 +521,6 @@ string nextBatchName() {
     }
 }
 
-// Reads a number or a variable, unknown variables become 0
-long long getValue(Process* p, const string& s) {
-    if (isdigit((unsigned char)s[0])) return stoll(s);
-    return p->vars[s];  // map makes it 0 if it's not declared yet
-}
-
 // Runs the current instruction of a process on the given core
 void execute(Process* p, int coreId) {
     Instruction& ins = p->code[p->pc];
@@ -284,15 +528,20 @@ void execute(Process* p, int coreId) {
     if (ins.type == "PRINT") {
         string msg = ins.args[0];
         // tack on the variable's value if one was given
-        if (ins.args.size() > 1) msg += to_string(getValue(p, ins.args[1]));
+        if (ins.args.size() > 1 && !ins.args[1].empty()) {
+            long long value = 0;
+            getVar(p, ins.args[1], value);
+            msg += to_string(value);
+        }
         p->logs.push_back(paint("(" + timestamp() + ")", GRAY) + " " +
                           paint("Core:" + to_string(coreId), CYAN) + " \"" + msg + "\"");
     } else if (ins.type == "DECLARE") {
-        p->vars[ins.args[0]] = clamp16(stoll(ins.args[1]));
-    } else if (ins.type == "ADD") {
-        p->vars[ins.args[0]] = clamp16(getValue(p, ins.args[1]) + getValue(p, ins.args[2]));
-    } else if (ins.type == "SUBTRACT") {
-        p->vars[ins.args[0]] = clamp16(getValue(p, ins.args[1]) - getValue(p, ins.args[2]));
+        setVar(p, ins.args[0], stoll(ins.args[1]));
+    } else if (ins.type == "ADD" || ins.type == "SUBTRACT") {
+        long long a = 0, b = 0;
+        readOperand(p, ins.args[1], a);
+        readOperand(p, ins.args[2], b);
+        setVar(p, ins.args[0], ins.type == "ADD" ? a + b : a - b);
     } else if (ins.type == "SLEEP") {
         p->wakeTick = cpuTicks + stoll(ins.args[0]);
     }
@@ -304,6 +553,13 @@ void execute(Process* p, int coreId) {
 void removeFromCore(int c) {
     cores[c]->core = -1;
     cores[c] = nullptr;
+}
+
+// Frees the memory of a process that is done
+void finishProcess(Process* p) {
+    p->finished = true;
+    p->finishedAt = timestamp();
+    freeProcessMemory(p);
 }
 
 // Gives every idle core the next process in the ready queue
@@ -326,7 +582,7 @@ void schedulerLoop() {
 
             // make a new dummy process every batch-process-freq ticks
             if (generating && cpuTicks % config.batchFreq == 0)
-                createProcess(nextBatchName());
+                createProcess(nextBatchName(), randMemSize());
 
             // move processes that are done sleeping back to the ready queue
             for (size_t i = 0; i < sleeping.size();) {
@@ -356,8 +612,7 @@ void schedulerLoop() {
 
                 if (p->pc >= (int)p->code.size()) {
                     // no more instructions left
-                    p->finished = true;
-                    p->finishedAt = timestamp();
+                    finishProcess(p);
                     removeFromCore(c);
                 } else if (p->wakeTick > cpuTicks) {
                     // it just went to sleep so it gives up the core
@@ -370,6 +625,13 @@ void schedulerLoop() {
                 }
             }
 
+            // count the cores that worked and the ones that sat idle
+            int busy = 0;
+            for (Process* p : cores)
+                if (p != nullptr) busy++;
+            activeTicks += busy;
+            idleTicks += config.numCpu - busy;
+
             // refill right away so cores don't sit empty until the next tick
             fillIdleCores();
 
@@ -377,6 +639,14 @@ void schedulerLoop() {
         }
         this_thread::sleep_for(chrono::milliseconds(TICK_MS));
     }
+}
+
+// Bytes inside the frames that are currently taken
+long long usedMemory() {
+    long long used = 0;
+    for (const Frame& f : frames)
+        if (f.pid != -1) used += config.memPerFrame;
+    return used;
 }
 
 // Builds the cpu usage and process list, colors are off for the log file
@@ -422,6 +692,8 @@ void printProcessSmi(Process* p) {
     lock_guard<mutex> lock(mtx);
     cout << "\nProcess name: " << paint(p->name, WHITE) << "\n";
     cout << "ID: " << paint(to_string(p->id), YELLOW) << "\n";
+    cout << "Memory: " << paint(to_string(p->memSize) + " bytes", YELLOW) << " ("
+         << p->pageCount << " page(s))\n";
     cout << "Logs:\n";
     for (const string& log : p->logs) cout << log << "\n";
     cout << "\n";
@@ -479,21 +751,37 @@ int main() {
             } else {
                 cores.assign(config.numCpu, nullptr);
                 coreTicks.assign(config.numCpu, 0);
+                // set up the main memory
+                physical.assign(config.maxOverallMem, 0);
+                frames.assign(config.maxOverallMem / config.memPerFrame, Frame());
+                backingStore.clear();
+                saveBackingStore();
                 initialized = true;
                 schedulerThread = thread(schedulerLoop);
                 cout << paint("Initialized with " + to_string(config.numCpu) + " CPU(s) using " +
                               config.scheduler + " scheduler", GREEN) << "\n";
+                cout << "Memory: " << paint(to_string(config.maxOverallMem), YELLOW) << " bytes, "
+                     << paint(to_string(config.maxOverallMem / config.memPerFrame), YELLOW)
+                     << " frame(s) of " << paint(to_string(config.memPerFrame), YELLOW) << " bytes\n";
             }
         } else if (!initialized) {
             cout << paint("Please type initialize first", RED) << "\n";
-        } else if (cmd == "screen" && flag == "-s" && !name.empty()) {
-            Process* p = nullptr;
-            {
-                lock_guard<mutex> lock(mtx);
-                if (findProcess(name) == nullptr) p = createProcess(name);
+        } else if (cmd == "screen" && flag == "-s") {
+            string sizeText;
+            ss >> sizeText;
+            if (name.empty() || sizeText.empty()) {
+                cout << paint("Usage: screen -s <process name> <process memory size>", RED) << "\n";
+            } else if (!validMemSize(stoll(sizeText))) {
+                cout << paint("invalid memory allocation", RED) << "\n";
+            } else {
+                Process* p = nullptr;
+                {
+                    lock_guard<mutex> lock(mtx);
+                    if (findProcess(name) == nullptr) p = createProcess(name, stoll(sizeText));
+                }
+                if (p == nullptr) cout << paint("Process " + name + " already exists", RED) << "\n";
+                else openScreen(p);
             }
-            if (p == nullptr) cout << paint("Process " + name + " already exists", RED) << "\n";
-            else openScreen(p);
         } else if (cmd == "screen" && flag == "-r" && !name.empty()) {
             Process* p = nullptr;
             {
