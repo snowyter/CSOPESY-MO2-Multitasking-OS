@@ -15,6 +15,7 @@
 #include <ctime>
 #include <cstdint>
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
 #include <algorithm>
 #include <filesystem>
@@ -93,6 +94,9 @@ struct Process {
     vector<string> logs;       // output of PRINT
     int core = -1;             // -1 means it's not on a core
     bool finished = false;
+    bool crashed = false;      // shut down because of a memory access violation
+    string crashTime;          // HH:MM:SS of the violation
+    string crashAddr;          // the address that caused it
     long long wakeTick = 0;  // tick when a sleeping process can run again
     long long delayLeft = 0; // busy waiting ticks before the next instruction
 
@@ -178,6 +182,57 @@ string hexAddr(int addr) {
     stringstream ss;
     ss << "0x" << uppercase << hex << addr;
     return ss.str();
+}
+
+// Turns 0x500 into 500. Only accepts the hex form used by READ and WRITE
+bool parseAddr(const string& s, int& out) {
+    if (s.size() < 3 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) return false;
+    char* end = nullptr;
+    long value = strtol(s.c_str() + 2, &end, 16);
+    if (end == s.c_str() + 2 || *end != '\0') return false;
+    if (value < 0 || value > 0xFFFF) return false;
+    out = (int)value;
+    return true;
+}
+
+// Removes the spaces at the start and the end of a string
+string trim(const string& s) {
+    size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == string::npos) return "";
+    size_t last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+// Makes a copy of a string in uppercase
+string upper(string s) {
+    for (char& c : s) c = (char)toupper((unsigned char)c);
+    return s;
+}
+
+// Splits a string on spaces
+vector<string> splitWords(const string& s) {
+    vector<string> words;
+    stringstream ss(s);
+    string word;
+    while (ss >> word) words.push_back(word);
+    return words;
+}
+
+// Checks that a word can be used as a variable name
+bool isVarName(const string& s) {
+    if (s.empty()) return false;
+    if (!isalpha((unsigned char)s[0]) && s[0] != '_') return false;
+    for (char c : s)
+        if (!isalnum((unsigned char)c) && c != '_') return false;
+    return true;
+}
+
+// Checks that a word is a plain positive number
+bool isNumber(const string& s) {
+    if (s.empty()) return false;
+    for (char c : s)
+        if (!isdigit((unsigned char)c)) return false;
+    return true;
 }
 
 // Turns on color support in the Windows console
@@ -437,13 +492,33 @@ bool readOperand(Process* p, const string& s, long long& out) {
 // processes
 //--------------------------------------------------------------------------
 
+// Rolls a memory size for a new dummy process
+long long randMemSize() {
+    int steps = 0;
+    for (long long m = config.minMemPerProc; m <= config.maxMemPerProc; m *= 2) steps++;
+    return config.minMemPerProc * (1LL << randRange(0, steps - 1));
+}
+
+// Picks an even address inside the data area of a process
+int randDataAddr(long long memSize) {
+    long long low = SYMBOL_TABLE_BYTES;
+    long long high = memSize - 2;
+    long long steps = (high - low) / 2;
+    return (int)(low + 2 * randRange(0, steps));
+}
+
 // Makes a random instruction, FOR loops can nest up to 3 deep
-Instruction randomInstruction(const string& procName, int depth) {
+Instruction randomInstruction(const string& procName, int depth, long long memSize) {
     const string varNames[] = {"x", "y", "z"};
     Instruction ins;
 
+    // READ and WRITE need room after the 64 byte symbol table
+    bool hasData = memSize > SYMBOL_TABLE_BYTES + 2;
+
     // only allow FOR if we haven't hit the nesting limit yet
-    int pick = (int)randRange(0, depth < 3 ? 5 : 4);
+    int pick = 0;
+    if (hasData) pick = (int)randRange(0, depth < 3 ? 7 : 6);
+    else pick = (int)randRange(0, depth < 3 ? 5 : 4);
 
     if (pick == 0) {
         ins.type = "PRINT";
@@ -458,12 +533,18 @@ Instruction randomInstruction(const string& procName, int depth) {
     } else if (pick == 4) {
         ins.type = "SLEEP";
         ins.args = {to_string(randRange(1, 5))};
+    } else if (pick == 5) {
+        ins.type = "READ";
+        ins.args = {varNames[randRange(0, 2)], hexAddr(randDataAddr(memSize))};
+    } else if (pick == 6) {
+        ins.type = "WRITE";
+        ins.args = {hexAddr(randDataAddr(memSize)), varNames[randRange(0, 2)]};
     } else {
         ins.type = "FOR";
         ins.repeats = (int)randRange(1, 3);
         int bodySize = (int)randRange(1, 3);
         for (int i = 0; i < bodySize; i++)
-            ins.body.push_back(randomInstruction(procName, depth + 1));
+            ins.body.push_back(randomInstruction(procName, depth + 1, memSize));
     }
     return ins;
 }
@@ -478,27 +559,13 @@ void flatten(const Instruction& ins, vector<Instruction>& out) {
     }
 }
 
-// Rolls a memory size for a new dummy process
-long long randMemSize() {
-    int steps = 0;
-    for (long long m = config.minMemPerProc; m <= config.maxMemPerProc; m *= 2) steps++;
-    return config.minMemPerProc * (1LL << randRange(0, steps - 1));
-}
-
-// Creates a process with random instructions and puts it in the ready queue
-Process* createProcess(const string& name, long long memSize) {
+// Makes the process and gives it its memory. The pages all start in the backing store
+Process* newProcess(const string& name, long long memSize) {
     Process* p = new Process();
     p->name = name;
     p->id = nextId++;
     p->createdAt = timestamp();
 
-    // keep adding random instructions until we reach the target count
-    long long count = randRange(config.minIns, config.maxIns);
-    while ((long long)p->code.size() < count)
-        flatten(randomInstruction(name, 0), p->code);
-    p->code.resize((size_t)count);  // cut off extra lines from the last loop
-
-    // give the process its memory, all of its pages start in the backing store
     p->memSize = memSize;
     p->pageCount = (int)(memSize / config.memPerFrame);
     p->pageTable.assign(p->pageCount, -1);
@@ -508,6 +575,27 @@ Process* createProcess(const string& name, long long memSize) {
 
     processes.push_back(p);
     byId[p->id] = p;
+    return p;
+}
+
+// Creates a process with random instructions and puts it in the ready queue
+Process* createProcess(const string& name, long long memSize) {
+    Process* p = newProcess(name, memSize);
+
+    // keep adding random instructions until we reach the target count
+    long long count = randRange(config.minIns, config.maxIns);
+    while ((long long)p->code.size() < count)
+        flatten(randomInstruction(name, 0, memSize), p->code);
+    p->code.resize((size_t)count);  // cut off extra lines from the last loop
+
+    readyQueue.push_back(p);
+    return p;
+}
+
+// Creates a process that runs the instructions typed by the user
+Process* createUserProcess(const string& name, long long memSize, const vector<Instruction>& code) {
+    Process* p = newProcess(name, memSize);
+    p->code = code;
     readyQueue.push_back(p);
     return p;
 }
@@ -521,16 +609,31 @@ string nextBatchName() {
     }
 }
 
+// Shuts a process down when it reads or writes memory that is not its own
+void crashProcess(Process* p, int addr) {
+    time_t now = time(nullptr);
+    char buf[16];
+    strftime(buf, sizeof(buf), "%H:%M:%S", localtime(&now));
+
+    p->crashed = true;
+    p->finished = true;
+    p->finishedAt = timestamp();
+    p->crashTime = buf;
+    p->crashAddr = hexAddr(addr);
+    freeProcessMemory(p);
+}
+
 // Runs the current instruction of a process on the given core
 void execute(Process* p, int coreId) {
     Instruction& ins = p->code[p->pc];
+    bool ok = true;
 
     if (ins.type == "PRINT") {
         string msg = ins.args[0];
         // tack on the variable's value if one was given
         if (ins.args.size() > 1 && !ins.args[1].empty()) {
             long long value = 0;
-            getVar(p, ins.args[1], value);
+            ok = getVar(p, ins.args[1], value);
             msg += to_string(value);
         }
         p->logs.push_back(paint("(" + timestamp() + ")", GRAY) + " " +
@@ -544,9 +647,139 @@ void execute(Process* p, int coreId) {
         setVar(p, ins.args[0], ins.type == "ADD" ? a + b : a - b);
     } else if (ins.type == "SLEEP") {
         p->wakeTick = cpuTicks + stoll(ins.args[0]);
+    } else if (ins.type == "READ") {
+        // takes the value at the address and puts it in the variable
+        int addr = 0;
+        uint16_t value = 0;
+        parseAddr(ins.args[1], addr);
+        if (!memRead16(p, addr, value)) {
+            crashProcess(p, addr);
+            return;
+        }
+        setVar(p, ins.args[0], value);
+    } else if (ins.type == "WRITE") {
+        // puts the value of the variable, or the number, at the address
+        int addr = 0;
+        long long value = 0;
+        parseAddr(ins.args[0], addr);
+        readOperand(p, ins.args[1], value);
+        if (!memWrite16(p, addr, clamp16(value))) {
+            crashProcess(p, addr);
+            return;
+        }
     }
 
-    p->pc++;
+    if (ok) p->pc++;
+}
+
+// Parses one instruction written by the user, false if it is not valid
+bool parseInstruction(const string& text, Instruction& ins) {
+    string s = trim(text);
+    string op;
+    size_t i = 0;
+    while (i < s.size() && s[i] != ' ' && s[i] != '(') op += s[i++];
+    op = upper(op);
+    string rest = trim(s.substr(i));
+
+    if (op == "PRINT") {
+        // PRINT("text"), PRINT(var) or PRINT("text" + var)
+        if (!rest.empty() && rest[0] == '(') {
+            if (rest.back() != ')') return false;
+            rest = rest.substr(1, rest.size() - 2);
+        }
+        vector<string> pieces;
+        string piece;
+        bool inString = false;
+        for (char c : rest) {
+            if (c == '"') { inString = !inString; piece += c; }
+            else if (c == '+' && !inString) { pieces.push_back(trim(piece)); piece.clear(); }
+            else piece += c;
+        }
+        pieces.push_back(trim(piece));
+
+        string msg, var;
+        for (const string& part : pieces) {
+            if (part.empty()) continue;
+            if (part[0] == '"') {
+                if (part.size() < 2 || part.back() != '"') return false;
+                msg += part.substr(1, part.size() - 2);
+            } else if (isVarName(part)) {
+                if (!var.empty()) return false;  // only one variable per PRINT
+                var = part;
+            } else {
+                return false;
+            }
+        }
+        ins.type = "PRINT";
+        ins.args = {msg, var};
+        return true;
+    }
+
+    vector<string> tok = splitWords(rest);
+    int addr = 0;
+
+    if (op == "DECLARE") {
+        if (tok.size() != 2 || !isVarName(tok[0]) || !isNumber(tok[1])) return false;
+        ins.type = op;
+        ins.args = tok;
+        return true;
+    }
+    if (op == "ADD" || op == "SUBTRACT") {
+        if (tok.size() != 3 || !isVarName(tok[0])) return false;
+        if (!isVarName(tok[1]) && !isNumber(tok[1])) return false;
+        if (!isVarName(tok[2]) && !isNumber(tok[2])) return false;
+        ins.type = op;
+        ins.args = tok;
+        return true;
+    }
+    if (op == "SLEEP") {
+        if (tok.size() != 1 || !isNumber(tok[0])) return false;
+        ins.type = op;
+        ins.args = tok;
+        return true;
+    }
+    if (op == "READ") {
+        if (tok.size() != 2 || !isVarName(tok[0]) || !parseAddr(tok[1], addr)) return false;
+        ins.type = op;
+        ins.args = tok;
+        return true;
+    }
+    if (op == "WRITE") {
+        if (tok.size() != 2 || !parseAddr(tok[0], addr)) return false;
+        if (!isVarName(tok[1]) && !isNumber(tok[1])) return false;
+        ins.type = op;
+        ins.args = tok;
+        return true;
+    }
+    return false;
+}
+
+// Splits the instruction string of screen -c on semicolons and parses each one
+bool parseInstructions(const string& text, vector<Instruction>& out) {
+    // some test cases copy the instructions with \" still in them
+    string clean;
+    for (size_t i = 0; i < text.size(); i++) {
+        if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '"') continue;
+        clean += text[i];
+    }
+
+    vector<string> parts;
+    string part;
+    bool inString = false;
+    for (char c : clean) {
+        if (c == '"') { inString = !inString; part += c; }
+        else if (c == ';' && !inString) { parts.push_back(part); part.clear(); }
+        else part += c;
+    }
+    parts.push_back(part);
+
+    for (const string& p : parts) {
+        if (trim(p).empty()) continue;  // empty part from a trailing semicolon
+        Instruction ins;
+        if (!parseInstruction(p, ins)) return false;
+        out.push_back(ins);
+    }
+    return out.size() >= 1 && out.size() <= 50;
 }
 
 // Takes a process off its core
@@ -610,7 +843,10 @@ void schedulerLoop() {
                     p->delayLeft = config.delay;
                 }
 
-                if (p->pc >= (int)p->code.size()) {
+                if (p->crashed) {
+                    // the memory manager already took its memory back
+                    removeFromCore(c);
+                } else if (p->pc >= (int)p->code.size()) {
                     // no more instructions left
                     finishProcess(p);
                     removeFromCore(c);
@@ -678,9 +914,10 @@ string buildReport(bool useColor) {
     for (Process* p : processes) {
         if (!p->finished) continue;
         ss << paint(padRight(p->name, 12), WHITE, useColor)
-           << paint("(" + p->finishedAt + ")", GRAY, useColor) << "    "
-           << paint("Finished", GREEN, useColor) << "    "
-           << paint(to_string(p->pc), YELLOW, useColor) << " / "
+           << paint("(" + p->finishedAt + ")", GRAY, useColor) << "    ";
+        if (p->crashed) ss << paint("Memory violation", RED, useColor) << "    ";
+        else ss << paint("Finished", GREEN, useColor) << "    ";
+        ss << paint(to_string(p->pc), YELLOW, useColor) << " / "
            << paint(to_string(p->code.size()), YELLOW, useColor) << "\n";
     }
     ss << paint(DIVIDER, GRAY, useColor) << "\n";
@@ -694,11 +931,20 @@ void printProcessSmi(Process* p) {
     cout << "ID: " << paint(to_string(p->id), YELLOW) << "\n";
     cout << "Memory: " << paint(to_string(p->memSize) + " bytes", YELLOW) << " ("
          << p->pageCount << " page(s))\n";
+    cout << "Status: ";
+    if (p->crashed) cout << paint("Shut down (memory access violation)", RED) << "\n";
+    else if (p->finished) cout << paint("Finished", GREEN) << "\n";
+    else cout << paint("Running", CYAN) << "\n";
     cout << "Logs:\n";
     for (const string& log : p->logs) cout << log << "\n";
     cout << "\n";
 
-    if (p->finished) {
+    if (p->crashed) {
+        cout << paint("Process shut down due to memory access violation error that occurred at " +
+                          p->crashTime + ". " + p->crashAddr + " invalid.",
+                      RED)
+             << "\n\n";
+    } else if (p->finished) {
         cout << paint("Finished!", GREEN) << "\n\n";
     } else {
         cout << "Current instruction line: " << paint(to_string(p->pc), YELLOW) << "\n";
@@ -769,7 +1015,7 @@ int main() {
         } else if (cmd == "screen" && flag == "-s") {
             string sizeText;
             ss >> sizeText;
-            if (name.empty() || sizeText.empty()) {
+            if (name.empty() || sizeText.empty() || !isNumber(sizeText)) {
                 cout << paint("Usage: screen -s <process name> <process memory size>", RED) << "\n";
             } else if (!validMemSize(stoll(sizeText))) {
                 cout << paint("invalid memory allocation", RED) << "\n";
@@ -782,15 +1028,46 @@ int main() {
                 if (p == nullptr) cout << paint("Process " + name + " already exists", RED) << "\n";
                 else openScreen(p);
             }
+        } else if (cmd == "screen" && flag == "-c") {
+            // the instructions are the rest of the line, inside quotes
+            string sizeText, rest;
+            ss >> sizeText;
+            getline(ss, rest);
+            rest = trim(rest);
+            if (rest.size() >= 2 && rest.front() == '"' && rest.back() == '"')
+                rest = rest.substr(1, rest.size() - 2);
+
+            vector<Instruction> code;
+            if (name.empty() || sizeText.empty() || !isNumber(sizeText) || !parseInstructions(rest, code)) {
+                cout << paint("invalid command", RED) << "\n";
+            } else if (!validMemSize(stoll(sizeText))) {
+                cout << paint("invalid memory allocation", RED) << "\n";
+            } else {
+                Process* p = nullptr;
+                {
+                    lock_guard<mutex> lock(mtx);
+                    if (findProcess(name) == nullptr) p = createUserProcess(name, stoll(sizeText), code);
+                }
+                if (p == nullptr) cout << paint("Process " + name + " already exists", RED) << "\n";
+                else openScreen(p);
+            }
         } else if (cmd == "screen" && flag == "-r" && !name.empty()) {
             Process* p = nullptr;
+            string crashMsg;
             {
                 lock_guard<mutex> lock(mtx);
                 p = findProcess(name);
                 // finished processes can't be opened anymore
-                if (p != nullptr && p->finished) p = nullptr;
+                if (p != nullptr && p->finished) {
+                    if (p->crashed)
+                        crashMsg = "Process " + p->name +
+                                   " shut down due to memory access violation error that occurred at " +
+                                   p->crashTime + ". " + p->crashAddr + " invalid.";
+                    p = nullptr;
+                }
             }
-            if (p == nullptr) cout << paint("Process " + name + " not found.", RED) << "\n";
+            if (!crashMsg.empty()) cout << paint(crashMsg, RED) << "\n";
+            else if (p == nullptr) cout << paint("Process " + name + " not found.", RED) << "\n";
             else openScreen(p);
         } else if (cmd == "screen" && flag == "-ls") {
             cout << buildReport(true);
