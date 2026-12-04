@@ -1,10 +1,12 @@
-CSOPESY MO1 - OS Emulator: Process Scheduler and CLI
+CSOPESY MO2 - Multitasking OS
+OS emulator with a CPU scheduler, command line interface, and memory management
 
 Group members:
-- Member 1
-- Member 2
-- Member 3
-- Member 4
+- Justin Ice David
+- Kryster Knowell Limpin
+- Keith Railey Singson
+
+Section S04, Group 10
 
 Entry file: main.cpp (the main function is at the bottom of this file)
 
@@ -25,19 +27,53 @@ How to run:
   3. Type "initialize" first, then use the other commands
 
 Main menu commands:
-  initialize          reads config.txt and starts the CPU scheduler
-  screen -s <name>    creates a new process and opens its screen
-  screen -r <name>    reopens the screen of a process that hasn't finished
-  screen -ls          shows CPU utilization and running/finished processes
-  scheduler-start     starts making dummy processes every batch-process-freq ticks
-  scheduler-stop      stops making dummy processes
-  report-util         saves the screen -ls output to csopesy-log.txt
-  exit                closes the emulator
+  initialize                       reads config.txt and starts the CPU scheduler
+  screen -s <name> <size>          makes a process with that much memory and opens its screen
+  screen -c <name> <size> "<ins>"  makes a process that runs the instructions you type
+  screen -r <name>                 reopens the screen of a process that hasn't finished
+  screen -ls                       shows CPU utilization and running/finished processes
+  scheduler-start                  starts making dummy processes every batch-process-freq ticks
+  scheduler-stop                   stops making dummy processes
+  process-smi                      memory summary and the running processes
+  vmstat                           detailed memory, page, and cpu tick numbers
+  report-util                      saves the screen -ls output to csopesy-log.txt
+  exit                             closes the emulator
 
 Process screen commands:
   process-smi         shows the process info and its logs
   exit                goes back to the main menu
 
+Process instructions:
+  PRINT("text")       plain message
+  PRINT("text" + var) message followed by the value of a variable
+  PRINT(var)          value of a variable
+  DECLARE var value   declares a uint16 variable
+  ADD varA varB value varA = varB + value
+  SUBTRACT varA varB value  varA = varB - value
+  SLEEP ticks         sleeps for that many cpu ticks
+  READ var 0xADDR     reads the uint16 at the address into the variable
+  WRITE 0xADDR value  writes a uint16 to the address, the value can be a variable or a number
+  FOR is only used by the dummy processes from scheduler-start
+
+screen -c example (the instructions are separated by semicolons, 1 to 50 of them):
+  screen -c process2 256 "DECLARE varA 10; DECLARE varB 5; ADD varA varA varB; WRITE 0x500 varA; READ varC 0x500; PRINT(\"Result: \" + varC)"
+
+Memory:
+  - a process memory size must be a power of 2 from 64 to 65536 bytes, otherwise
+    the console prints "invalid memory allocation"
+  - every process gets its own memory of that size, split into pages of
+    mem-per-frame bytes. One page fits in one frame
+  - the first 64 bytes of page 0 are the symbol table, it holds 32 uint16
+    variables and every variable takes 2 bytes
+  - a page that is not in a frame causes a page fault. The page is loaded from
+    csopesy-backing-store.txt and, if there is no free frame, the least recently
+    used page is written back to that file first
+  - reading or writing an address outside the process memory shuts the process
+    down with a memory access violation error
+
 Notes:
   - One CPU tick is 100 ms of real time (TICK_MS at the top of main.cpp)
   - FOR loops are unrolled into a flat instruction list when a process is created
+  - csopesy-backing-store.txt keeps a copy of every page of every process. A page
+    that is not in a frame is read back from it, and a page that is evicted is
+    written to it first
