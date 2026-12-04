@@ -42,7 +42,7 @@ const string WHITE = "\033[97m";
 const string DIVIDER = "------------------------------------------";
 
 const string DEVELOPERS = "Justin David, Kryster Limpin, Railey Singson";
-const string LAST_UPDATED = "12-01-2026";
+const string LAST_UPDATED = "12-04-2026";
 
 // where the pages that are not in main memory are saved
 const string BACKING_FILE = "csopesy-backing-store.txt";
@@ -885,6 +885,75 @@ long long usedMemory() {
     return used;
 }
 
+// Counts how many pages of a process are inside the frames
+int residentPages(Process* p) {
+    int count = 0;
+    for (int i = 0; i < p->pageCount; i++)
+        if (residentFrame(p, i) >= 0) count++;
+    return count;
+}
+
+// process-smi from the main menu, a short memory summary like nvidia-smi
+void printSystemSmi() {
+    lock_guard<mutex> lock(mtx);
+
+    int busy = 0;
+    for (Process* p : cores)
+        if (p != nullptr) busy++;
+    long long used = usedMemory();
+    int util = (int)(used * 100 / config.maxOverallMem);
+
+    cout << "\n";
+    cout << paint("---------------------------------------------", GRAY) << "\n";
+    cout << paint("| PROCESS-SMI V01.00  Driver Version: 01.00 |", WHITE) << "\n";
+    cout << paint("---------------------------------------------", GRAY) << "\n";
+    cout << "CPU-Util: " << paint(to_string(busy * 100 / config.numCpu) + "%", YELLOW) << "\n";
+    cout << "Memory Usage: " << paint(to_string(used) + "B", YELLOW) << " / "
+         << paint(to_string(config.maxOverallMem) + "B", YELLOW) << "\n";
+    cout << "Memory Util: " << paint(to_string(util) + "%", YELLOW) << "\n\n";
+    cout << paint("=============================================", GRAY) << "\n";
+    cout << "Running processes and memory usage:\n";
+    cout << paint("---------------------------------------------", GRAY) << "\n";
+    for (Process* p : processes) {
+        if (p->core == -1) continue;
+        cout << paint(padRight(p->name, 12), WHITE) << paint(to_string(p->memSize) + "B", YELLOW) << "\n";
+    }
+    cout << paint("---------------------------------------------", GRAY) << "\n\n";
+}
+
+// vmstat, the detailed memory, page and cpu tick numbers
+void printVmStat() {
+    lock_guard<mutex> lock(mtx);
+
+    long long used = usedMemory();
+
+    cout << "\n";
+    cout << "Total memory: " << paint(to_string(config.maxOverallMem) + " bytes", YELLOW) << "\n";
+    cout << "Used memory: " << paint(to_string(used) + " bytes", YELLOW) << "\n";
+    cout << "Free memory: " << paint(to_string(config.maxOverallMem - used) + " bytes", YELLOW) << "\n";
+    cout << "Idle cpu ticks: " << paint(to_string(idleTicks), YELLOW) << "\n";
+    cout << "Active cpu ticks: " << paint(to_string(activeTicks), YELLOW) << "\n";
+    cout << "Total cpu ticks: " << paint(to_string(idleTicks + activeTicks), YELLOW) << "\n";
+    cout << "Num paged in: " << paint(to_string(pagesIn), YELLOW) << "\n";
+    cout << "Num paged out: " << paint(to_string(pagesOut), YELLOW) << "\n\n";
+
+    cout << "Active processes:\n";
+    for (Process* p : processes) {
+        if (p->core == -1) continue;
+        cout << paint(padRight(p->name, 12), WHITE) << "Core: " << paint(to_string(p->core), YELLOW)
+             << "    Pages in memory: " << paint(to_string(residentPages(p)) + " / " + to_string(p->pageCount), YELLOW)
+             << "\n";
+    }
+    cout << "\nInactive processes:\n";
+    for (Process* p : processes) {
+        if (p->core != -1 || p->finished) continue;
+        cout << paint(padRight(p->name, 12), WHITE) << paint("Waiting", CYAN)
+             << "    Pages in memory: " << paint(to_string(residentPages(p)) + " / " + to_string(p->pageCount), YELLOW)
+             << "\n";
+    }
+    cout << "\n";
+}
+
 // Builds the cpu usage and process list, colors are off for the log file
 string buildReport(bool useColor) {
     lock_guard<mutex> lock(mtx);
@@ -906,6 +975,7 @@ string buildReport(bool useColor) {
         ss << paint(padRight(p->name, 12), WHITE, useColor)
            << paint("(" + p->createdAt + ")", GRAY, useColor) << "    Core: "
            << paint(padRight(to_string(p->core), 6), YELLOW, useColor)
+           << paint(padRight("Running", 18), CYAN, useColor)
            << paint(to_string(p->pc), YELLOW, useColor) << " / "
            << paint(to_string(p->code.size()), YELLOW, useColor) << "\n";
     }
@@ -915,8 +985,8 @@ string buildReport(bool useColor) {
         if (!p->finished) continue;
         ss << paint(padRight(p->name, 12), WHITE, useColor)
            << paint("(" + p->finishedAt + ")", GRAY, useColor) << "    ";
-        if (p->crashed) ss << paint("Memory violation", RED, useColor) << "    ";
-        else ss << paint("Finished", GREEN, useColor) << "    ";
+        if (p->crashed) ss << paint(padRight("Memory violation", 18), RED, useColor);
+        else ss << paint(padRight("Finished", 18), GREEN, useColor);
         ss << paint(to_string(p->pc), YELLOW, useColor) << " / "
            << paint(to_string(p->code.size()), YELLOW, useColor) << "\n";
     }
@@ -1071,6 +1141,10 @@ int main() {
             else openScreen(p);
         } else if (cmd == "screen" && flag == "-ls") {
             cout << buildReport(true);
+        } else if (cmd == "process-smi") {
+            printSystemSmi();
+        } else if (cmd == "vmstat") {
+            printVmStat();
         } else if (cmd == "scheduler-start") {
             lock_guard<mutex> lock(mtx);
             if (generating) cout << paint("Scheduler is already generating processes", YELLOW) << "\n";
