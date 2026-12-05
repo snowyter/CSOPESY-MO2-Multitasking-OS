@@ -42,7 +42,7 @@ const string WHITE = "\033[97m";
 const string DIVIDER = "------------------------------------------";
 
 const string DEVELOPERS = "Justin David, Kryster Limpin, Railey Singson";
-const string LAST_UPDATED = "12-04-2026";
+const string LAST_UPDATED = "12-05-2026";
 
 // where the pages that are not in main memory are saved
 const string BACKING_FILE = "csopesy-backing-store.txt";
@@ -80,7 +80,13 @@ struct Instruction {
 struct Frame {
     int pid = -1;
     int page = -1;
-    long long stamp = 0;  // last time this frame was used, for the replacement
+};
+
+// One entry of the page table of a process
+struct PageEntry {
+    int frame = -1;      // frame number, only used when the page is valid
+    bool valid = false;  // valid-invalid bit, invalid means the page is in the backing store
+    bool dirty = false;  // modify bit, set when the page is written to while in a frame
 };
 
 // A process and everything it needs while running
@@ -103,7 +109,7 @@ struct Process {
     // memory of this process
     long long memSize = 0;      // bytes the process asked for
     int pageCount = 0;          // memSize / mem-per-frame
-    vector<int> pageTable;      // page number -> frame number, -1 if not in memory
+    vector<PageEntry> pageTable;  // one entry per page
     map<string, int> vars;      // variable name -> slot in the symbol table
 };
 
@@ -123,8 +129,9 @@ int nextBatchNum = 1;
 // the main memory and the backing store
 vector<uint8_t> physical;                   // every frame, one after the other
 vector<Frame> frames;                       // says which page each frame holds
+deque<int> freeFrames;                      // free-frame list, used as a queue
+deque<int> loadOrder;                       // used frames in the order they were loaded, for FIFO
 map<string, vector<uint8_t>> backingStore;  // pages saved in csopesy-backing-store.txt
-long long frameClock = 0;
 long long pagesIn = 0;
 long long pagesOut = 0;
 
@@ -324,10 +331,6 @@ bool loadConfig() {
     return true;
 }
 
-//--------------------------------------------------------------------------
-// memory manager
-//--------------------------------------------------------------------------
-
 // Finds a process by name, nullptr if it doesn't exist
 Process* findProcess(const string& name) {
     for (Process* p : processes)
@@ -356,36 +359,43 @@ void saveBackingStore() {
 // Finds the frame a page is in, -1 if the page is not in memory
 int residentFrame(Process* p, int page) {
     if (page < 0 || page >= p->pageCount) return -1;
-    int f = p->pageTable[page];
-    if (f < 0) return -1;
-    // the frame may have been taken by another process since
-    if (frames[f].pid != p->id || frames[f].page != page) return -1;
-    return f;
+    if (!p->pageTable[page].valid) return -1;
+    return p->pageTable[page].frame;
 }
 
-// Picks a frame for a new page, evicting the least recently used one
+// Gets a frame for a new page. Takes the first one in the free-frame list, and if
+// there is none, the page that has been in memory the longest is the victim (FIFO)
 int pickFrame() {
-    for (int f = 0; f < (int)frames.size(); f++)
-        if (frames[f].pid == -1) return f;
+    if (!freeFrames.empty()) {
+        int f = freeFrames.front();
+        freeFrames.pop_front();
+        return f;
+    }
 
-    // no free frame, so take the one that has not been used for the longest time
-    int victim = 0;
-    for (int f = 1; f < (int)frames.size(); f++)
-        if (frames[f].stamp < frames[victim].stamp) victim = f;
+    int victim = loadOrder.front();
+    loadOrder.pop_front();
 
-    // copy the victim back to the backing store
     Process* owner = byId[frames[victim].pid];
     if (owner != nullptr) {
-        vector<uint8_t> bytes(physical.begin() + victim * config.memPerFrame,
-                              physical.begin() + (victim + 1) * config.memPerFrame);
-        backingStore[pageKey(owner, frames[victim].page)] = bytes;
-        owner->pageTable[frames[victim].page] = -1;
+        PageEntry& entry = owner->pageTable[frames[victim].page];
+        // a clean page is already the same in the backing store, so only a dirty one is written back
+        if (entry.dirty) {
+            vector<uint8_t> bytes(physical.begin() + victim * config.memPerFrame,
+                                  physical.begin() + (victim + 1) * config.memPerFrame);
+            backingStore[pageKey(owner, frames[victim].page)] = bytes;
+            saveBackingStore();
+        }
+        entry.valid = false;
+        entry.dirty = false;
+        entry.frame = -1;
     }
+    frames[victim].pid = -1;
+    frames[victim].page = -1;
     pagesOut++;
     return victim;
 }
 
-// Brings a page from the backing store into a frame
+// Page fault: brings a page from the backing store into a frame
 int pageFault(Process* p, int page) {
     int f = pickFrame();
     vector<uint8_t>& bytes = backingStore[pageKey(p, page)];
@@ -394,32 +404,36 @@ int pageFault(Process* p, int page) {
     copy(bytes.begin(), bytes.end(), physical.begin() + f * config.memPerFrame);
     frames[f].pid = p->id;
     frames[f].page = page;
-    frames[f].stamp = ++frameClock;
-    p->pageTable[page] = f;
+    loadOrder.push_back(f);
+
+    // update the page table, the page is valid now
+    p->pageTable[page].frame = f;
+    p->pageTable[page].valid = true;
+    p->pageTable[page].dirty = false;
     pagesIn++;
-    saveBackingStore();
     return f;
 }
 
 // Reads one byte from the memory of a process, false if the address is invalid
 bool memRead(Process* p, int addr, uint8_t& out) {
     if (addr < 0 || addr >= p->memSize) return false;
-    int page = addr / (int)config.memPerFrame;
+    int page = addr / (int)config.memPerFrame;    // page number
+    int offset = addr % (int)config.memPerFrame;  // offset inside the page
     int f = residentFrame(p, page);
     if (f < 0) f = pageFault(p, page);
-    if (f < 0) return false;
-    out = physical[f * config.memPerFrame + addr % config.memPerFrame];
+    out = physical[f * config.memPerFrame + offset];
     return true;
 }
 
 // Writes one byte to the memory of a process, false if the address is invalid
 bool memWrite(Process* p, int addr, uint8_t value) {
     if (addr < 0 || addr >= p->memSize) return false;
-    int page = addr / (int)config.memPerFrame;
+    int page = addr / (int)config.memPerFrame;    // page number
+    int offset = addr % (int)config.memPerFrame;  // offset inside the page
     int f = residentFrame(p, page);
     if (f < 0) f = pageFault(p, page);
-    if (f < 0) return false;
-    physical[f * config.memPerFrame + addr % config.memPerFrame] = value;
+    physical[f * config.memPerFrame + offset] = value;
+    p->pageTable[page].dirty = true;
     return true;
 }
 
@@ -440,12 +454,17 @@ bool memWrite16(Process* p, int addr, uint16_t value) {
 
 // Gives the frames and the backing store pages of a process back to the system
 void freeProcessMemory(Process* p) {
-    for (int f = 0; f < (int)frames.size(); f++) {
-        if (frames[f].pid == p->id) {
-            frames[f].pid = -1;
-            frames[f].page = -1;
-            frames[f].stamp = 0;
-        }
+    for (int i = 0; i < p->pageCount; i++) {
+        PageEntry& entry = p->pageTable[i];
+        if (!entry.valid) continue;
+        int f = entry.frame;
+        frames[f].pid = -1;
+        frames[f].page = -1;
+        // the frame goes to the end of the free-frame list
+        freeFrames.push_back(f);
+        loadOrder.erase(find(loadOrder.begin(), loadOrder.end(), f));
+        entry.valid = false;
+        entry.frame = -1;
     }
     for (int i = 0; i < p->pageCount; i++) backingStore.erase(pageKey(p, i));
     saveBackingStore();
@@ -487,10 +506,6 @@ bool readOperand(Process* p, const string& s, long long& out) {
     }
     return getVar(p, s, out);
 }
-
-//--------------------------------------------------------------------------
-// processes
-//--------------------------------------------------------------------------
 
 // Rolls a memory size for a new dummy process
 long long randMemSize() {
@@ -568,7 +583,7 @@ Process* newProcess(const string& name, long long memSize) {
 
     p->memSize = memSize;
     p->pageCount = (int)(memSize / config.memPerFrame);
-    p->pageTable.assign(p->pageCount, -1);
+    p->pageTable.assign(p->pageCount, PageEntry());
     for (int i = 0; i < p->pageCount; i++)
         backingStore[pageKey(p, i)] = vector<uint8_t>(config.memPerFrame, 0);
     saveBackingStore();
@@ -626,14 +641,13 @@ void crashProcess(Process* p, int addr) {
 // Runs the current instruction of a process on the given core
 void execute(Process* p, int coreId) {
     Instruction& ins = p->code[p->pc];
-    bool ok = true;
 
     if (ins.type == "PRINT") {
         string msg = ins.args[0];
         // tack on the variable's value if one was given
         if (ins.args.size() > 1 && !ins.args[1].empty()) {
             long long value = 0;
-            ok = getVar(p, ins.args[1], value);
+            getVar(p, ins.args[1], value);
             msg += to_string(value);
         }
         p->logs.push_back(paint("(" + timestamp() + ")", GRAY) + " " +
@@ -669,7 +683,7 @@ void execute(Process* p, int coreId) {
         }
     }
 
-    if (ok) p->pc++;
+    p->pc++;
 }
 
 // Parses one instruction written by the user, false if it is not valid
@@ -1070,6 +1084,9 @@ int main() {
                 // set up the main memory
                 physical.assign(config.maxOverallMem, 0);
                 frames.assign(config.maxOverallMem / config.memPerFrame, Frame());
+                freeFrames.clear();
+                loadOrder.clear();
+                for (int f = 0; f < (int)frames.size(); f++) freeFrames.push_back(f);
                 backingStore.clear();
                 saveBackingStore();
                 initialized = true;

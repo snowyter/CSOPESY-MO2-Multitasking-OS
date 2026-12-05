@@ -65,15 +65,18 @@ Memory:
     mem-per-frame bytes. One page fits in one frame
   - the first 64 bytes of page 0 are the symbol table, it holds 32 uint16
     variables and every variable takes 2 bytes
+  - every page table entry has a valid-invalid bit, a frame number and a dirty
+    (modify) bit. When a process starts, all its pages are invalid (demand paging)
   - a page that is not in a frame causes a page fault. The page is loaded from
-    csopesy-backing-store.txt and, if there is no free frame, the least recently
-    used page is written back to that file first
+    csopesy-backing-store.txt into the first frame of the free-frame list
+  - if there is no free frame, the page that has been in memory the longest is
+    the victim (FIFO). It is only written back to the backing store if it is dirty
+  - when a process finishes, its frames go back to the end of the free-frame list
   - reading or writing an address outside the process memory shuts the process
     down with a memory access violation error
 
 Notes:
   - One CPU tick is 100 ms of real time (TICK_MS at the top of main.cpp)
   - FOR loops are unrolled into a flat instruction list when a process is created
-  - csopesy-backing-store.txt keeps a copy of every page of every process. A page
-    that is not in a frame is read back from it, and a page that is evicted is
-    written to it first
+  - csopesy-backing-store.txt keeps a copy of every page of every process that is
+    still running
