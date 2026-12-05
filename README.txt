@@ -30,10 +30,12 @@ Main menu commands:
   initialize                       reads config.txt and starts the CPU scheduler
   screen -s <name> <size>          makes a process with that much memory and opens its screen
   screen -c <name> <size> "<ins>"  makes a process that runs the instructions you type
-                                   (<size> is optional, it uses 65536 if left out)
+                                   (<size> is optional, it uses 65536, or max-overall-mem if that is smaller)
   screen -r <name>                 reopens the screen of a process that hasn't finished
   screen -ls                       shows CPU utilization and running/finished processes
+                                   (screen-ls without the space also works)
   scheduler-start                  starts making dummy processes every batch-process-freq ticks
+                                   (scheduler-test is the same command)
   scheduler-stop                   stops making dummy processes
   process-smi                      memory summary and the running processes
   vmstat                           detailed memory, page, and cpu tick numbers
@@ -59,10 +61,17 @@ Process instructions:
 screen -c example (the instructions are separated by semicolons, 1 to 50 of them):
   screen -c process2 2048 "DECLARE varA 10; DECLARE varB 5; ADD varA varA varB; WRITE 0x500 varA; READ varC 0x500; PRINT(\"Result: \" + varC)"
   screen -c process2 "DECLARE varA 10; DECLARE varB 5; ADD varA varA varB; WRITE 0x500 varA; READ varC 0x500; PRINT(\"Result: \" + varC)"
-  Both print "Result: 15". The second one has no size, so it gets 65536 bytes, the
-  largest size the specs allow, and every address from 0x0 to 0xFFFF is valid.
+  Both print "Result: 15". The second one has no size, so it gets 65536 bytes (the
+  largest size the specs allow), or all of max-overall-mem if that is smaller.
   With a size below 2048 the process shuts down with a memory access violation, because
   0x500 (1280) is outside its memory
+
+config.txt memory values:
+  - every memory value must be a power of 2. Values below the specs' 64 bytes are
+    accepted for max-overall-mem and mem-per-frame (the quiz uses mem-per-frame 8)
+  - min-mem-per-proc and max-mem-per-proc below 64 are raised to 64, because a
+    process needs 64 bytes for its symbol table. Above 65536 they are lowered to 65536
+  - initialize prints a note for every value it had to change
 
 Memory:
   - a process memory size must be a power of 2 from 64 to 65536 bytes, otherwise
@@ -81,6 +90,10 @@ Memory:
   - when a process finishes, its frames go back to the end of the free-frame list
   - reading or writing an address outside the process memory shuts the process
     down with a memory access violation error
+  - memory is given to a process when it is assigned a CPU worker. A process that
+    is bigger than max-overall-mem can never be given its memory, so it waits in
+    the ready queue forever and the cores skip it. If every process is too big,
+    no process can run and the CPU stays at 0% (a deadlock)
 
 Notes:
   - One CPU tick is 100 ms of real time (TICK_MS at the top of main.cpp). The time

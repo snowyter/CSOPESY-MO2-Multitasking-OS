@@ -55,6 +55,9 @@ const int MAX_VARIABLES = 32;
 const long long MIN_PROCESS_MEM = 64;
 const long long MAX_PROCESS_MEM = 65536;
 
+// the main memory is a real array inside the emulator, so it is kept to 16 MB at most
+const long long MAX_MAIN_MEM = 16777216;
+
 // Settings loaded from config.txt
 struct Config {
     int numCpu = 4;
@@ -313,10 +316,20 @@ void printHeader() {
     cout << paint(DIVIDER, GRAY) << "\n\n";
 }
 
-// Memory sizes must be a power of 2 between 64 bytes and 65536 bytes
+// Checks that a number is a power of 2 (1, 2, 4, 8, ...)
+bool isPowerOf2(long long n) {
+    return n >= 1 && (n & (n - 1)) == 0;
+}
+
+// Process memory sizes must be a power of 2 between 64 bytes and 65536 bytes
 bool validMemSize(long long size) {
     if (size < MIN_PROCESS_MEM || size > MAX_PROCESS_MEM) return false;
-    return (size & (size - 1)) == 0;
+    return isPowerOf2(size);
+}
+
+// Prints a note when a value from config.txt had to be changed
+void configNote(const string& msg) {
+    cout << paint("Note: " + msg, YELLOW) << "\n";
 }
 
 // Reads config.txt, returns false if the file is missing
@@ -359,14 +372,52 @@ bool loadConfig() {
     if (config.maxIns < config.minIns) config.maxIns = config.minIns;
     if (config.delay < 0) config.delay = 0;
 
-    // memory values are powers of 2, so a bad one goes back to the default
-    if (!validMemSize(config.maxOverallMem)) config.maxOverallMem = 16384;
-    if (!validMemSize(config.memPerFrame)) config.memPerFrame = 256;
-    if (!validMemSize(config.minMemPerProc)) config.minMemPerProc = 256;
-    if (!validMemSize(config.maxMemPerProc)) config.maxMemPerProc = 4096;
-    if (config.minMemPerProc < 64) config.minMemPerProc = 64;
-    if (config.maxMemPerProc < config.minMemPerProc) config.maxMemPerProc = config.minMemPerProc;
-    if (config.memPerFrame > config.maxOverallMem) config.memPerFrame = config.maxOverallMem;
+    // Memory values have to be powers of 2. The specs say 64 to 65536 bytes, but the quiz
+    // also uses smaller ones (like mem-per-frame 8), so any power of 2 is accepted and only
+    // the values that can't work are changed. A note is printed for every change.
+    // main memory
+    if (!isPowerOf2(config.maxOverallMem)) {
+        configNote("max-overall-mem " + to_string(config.maxOverallMem) + " is not a power of 2, using 16384");
+        config.maxOverallMem = 16384;
+    } else if (config.maxOverallMem > MAX_MAIN_MEM) {
+        configNote("max-overall-mem " + to_string(config.maxOverallMem) + " is too big, using " + to_string(MAX_MAIN_MEM));
+        config.maxOverallMem = MAX_MAIN_MEM;
+    }
+
+    // frame size, it can't be bigger than the whole memory
+    if (!isPowerOf2(config.memPerFrame)) {
+        configNote("mem-per-frame " + to_string(config.memPerFrame) + " is not a power of 2, using 256");
+        config.memPerFrame = 256;
+    }
+    if (config.memPerFrame > config.maxOverallMem) {
+        configNote("mem-per-frame " + to_string(config.memPerFrame) + " is bigger than max-overall-mem, using " +
+                   to_string(config.maxOverallMem));
+        config.memPerFrame = config.maxOverallMem;
+    }
+
+    // process memory, from 64 bytes (room for the symbol table) up to 65536 bytes
+    long long* procMem[2] = {&config.minMemPerProc, &config.maxMemPerProc};
+    const string procKey[2] = {"min-mem-per-proc", "max-mem-per-proc"};
+    const long long procDefault[2] = {256, 4096};
+    for (int i = 0; i < 2; i++) {
+        long long& mem = *procMem[i];
+        if (!isPowerOf2(mem)) {
+            configNote(procKey[i] + " " + to_string(mem) + " is not a power of 2, using " + to_string(procDefault[i]));
+            mem = procDefault[i];
+        } else if (mem < MIN_PROCESS_MEM) {
+            configNote(procKey[i] + " " + to_string(mem) + " raised to " + to_string(MIN_PROCESS_MEM) +
+                       ", a process needs 64 bytes for its symbol table");
+            mem = MIN_PROCESS_MEM;
+        } else if (mem > MAX_PROCESS_MEM) {
+            configNote(procKey[i] + " " + to_string(mem) + " lowered to " + to_string(MAX_PROCESS_MEM) +
+                       ", the largest process size in the specs");
+            mem = MAX_PROCESS_MEM;
+        }
+    }
+    if (config.maxMemPerProc < config.minMemPerProc) {
+        configNote("max-mem-per-proc is smaller than min-mem-per-proc, using " + to_string(config.minMemPerProc));
+        config.maxMemPerProc = config.minMemPerProc;
+    }
     return true;
 }
 
@@ -876,14 +927,24 @@ void finishProcess(Process* p) {
     freeProcessMemory(p);
 }
 
-// Gives every idle core the next process in the ready queue
+// Memory is given to a process when it is assigned a CPU worker. A process that needs more
+// frames than the whole main memory has can never be given its memory, so it can never run
+bool fitsInMemory(Process* p) {
+    return p->pageCount <= (int)frames.size();
+}
+
+// Gives every idle core the first process in the ready queue that can be given memory.
+// The ones that can never fit stay in the ready queue and wait forever
 void fillIdleCores() {
     for (int c = 0; c < config.numCpu; c++) {
-        if (cores[c] == nullptr && !readyQueue.empty()) {
-            cores[c] = readyQueue.front();
-            readyQueue.pop_front();
+        if (cores[c] != nullptr) continue;
+        for (deque<Process*>::iterator it = readyQueue.begin(); it != readyQueue.end(); ++it) {
+            if (!fitsInMemory(*it)) continue;
+            cores[c] = *it;
+            readyQueue.erase(it);
             cores[c]->core = c;
             coreTicks[c] = 0;
+            break;
         }
     }
 }
@@ -1051,8 +1112,9 @@ void printVmStat() {
     for (Process* p : processes) {
         if (p->core != -1 || p->finished) continue;
         cout << paint(padRight(p->name, 12), WHITE) << paint("Waiting", CYAN)
-             << "    Pages in memory: " << paint(to_string(residentPages(p)) + " / " + to_string(p->pageCount), YELLOW)
-             << "\n";
+             << "    Pages in memory: " << paint(to_string(residentPages(p)) + " / " + to_string(p->pageCount), YELLOW);
+        if (!fitsInMemory(p)) cout << paint("    (bigger than main memory, can never run)", RED);
+        cout << "\n";
     }
     cout << "\n";
 }
@@ -1107,6 +1169,9 @@ void printProcessSmi(Process* p) {
     cout << "Status: ";
     if (p->crashed) cout << paint("Shut down (memory access violation)", RED) << "\n";
     else if (p->finished) cout << paint("Finished", GREEN) << "\n";
+    else if (!fitsInMemory(p))
+        cout << paint("Waiting, needs " + to_string(p->memSize) + " bytes but the main memory is only " +
+                          to_string(config.maxOverallMem) + " bytes, so it can never run", RED) << "\n";
     else cout << paint("Running", CYAN) << "\n";
     cout << "Logs:\n";
     for (const string& log : p->logs) cout << log << "\n";
@@ -1212,9 +1277,12 @@ int main() {
             if (!rest.empty() && rest.front() == '"') {
                 // no memory size given, like the examples in the specs:
                 // screen -c process2 "DECLARE varA 10; ..."
-                // the process gets 65536 bytes, the largest size the specs allow, so every
-                // address from 0x0 to 0xFFFF is valid (like 0x500 in the specs' example)
-                sizeText = to_string(MAX_PROCESS_MEM);
+                // the process gets the largest size it can, so addresses like 0x500 in the
+                // specs' example are valid: 65536 bytes (the largest size in the specs), or
+                // all of max-overall-mem if that is smaller, since a process bigger than the
+                // main memory can never run
+                long long biggest = min(MAX_PROCESS_MEM, config.maxOverallMem);
+                sizeText = to_string(max(MIN_PROCESS_MEM, biggest));
             } else {
                 // screen -c process2 256 "DECLARE varA 10; ..."
                 size_t space = rest.find_first_of(" \t");
@@ -1256,13 +1324,15 @@ int main() {
             if (!crashMsg.empty()) cout << paint(crashMsg, RED) << "\n";
             else if (p == nullptr) cout << paint("Process " + name + " not found.", RED) << "\n";
             else openScreen(p);
-        } else if (cmd == "screen" && flag == "-ls") {
+        } else if ((cmd == "screen" && flag == "-ls") || cmd == "screen-ls") {
+            // screen-ls (no space) is how some of the quiz questions write it
             cout << buildReport(true);
         } else if (cmd == "process-smi") {
             printSystemSmi();
         } else if (cmd == "vmstat") {
             printVmStat();
-        } else if (cmd == "scheduler-start") {
+        } else if (cmd == "scheduler-start" || cmd == "scheduler-test") {
+            // scheduler-test is the name from MO1 and the one the quiz uses
             lock_guard<mutex> lock(mtx);
             if (generating) cout << paint("Scheduler is already generating processes", YELLOW) << "\n";
             else { generating = true; cout << paint("Started generating processes", GREEN) << "\n"; }
