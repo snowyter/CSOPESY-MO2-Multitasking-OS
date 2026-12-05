@@ -36,9 +36,10 @@ Main menu commands:
                                    (screen-ls without the space also works)
   scheduler-start                  starts making dummy processes every batch-process-freq ticks
                                    (scheduler-test is the same command)
+                                   (the first one is made batch-process-freq ticks after you type it)
   scheduler-stop                   stops making dummy processes
   process-smi                      memory summary and the running processes
-  vmstat                           detailed memory, page, and cpu tick numbers
+  vmstat                           detailed memory (total, used/active, free), page, and cpu tick numbers
   report-util                      saves the screen -ls output to csopesy-log.txt
   exit                             closes the emulator
 

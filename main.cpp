@@ -133,6 +133,7 @@ vector<Process*> cores;       // what each core is running, nullptr if idle
 vector<long long> coreTicks;  // how long the current process has been on each core
 long long cpuTicks = 0;
 bool generating = false;
+long long batchTicks = 0;     // ticks since the last dummy process was made
 int nextId = 1;
 int nextBatchNum = 1;
 
@@ -647,10 +648,15 @@ Instruction randomInstruction(const string& procName, int depth, long long memSi
     // READ and WRITE need room after the 64 byte symbol table
     bool hasData = memSize > SYMBOL_TABLE_BYTES + 2;
 
-    // only allow FOR if we haven't hit the nesting limit yet
-    int pick = 0;
-    if (hasData) pick = (int)randRange(0, depth < 3 ? 7 : 6);
-    else pick = (int)randRange(0, depth < 3 ? 5 : 4);
+    // only allow FOR if we haven't hit the nesting limit yet. 0-4 are the MO1 instructions,
+    // 5-6 are READ and WRITE (only when there is room for them) and 7 is FOR
+    vector<int> picks = {0, 1, 2, 3, 4};
+    if (hasData) {
+        picks.push_back(5);
+        picks.push_back(6);
+    }
+    if (depth < 3) picks.push_back(7);
+    int pick = picks[randRange(0, (long long)picks.size() - 1)];
 
     if (pick == 0) {
         ins.type = "PRINT";
@@ -962,10 +968,6 @@ void schedulerLoop() {
         {
             lock_guard<mutex> lock(mtx);
 
-            // make a new dummy process every batch-process-freq ticks
-            if (generating && cpuTicks % config.batchFreq == 0)
-                createProcess(nextBatchName(), randMemSize());
-
             // move processes that are done sleeping back to the ready queue
             for (size_t i = 0; i < sleeping.size();) {
                 if (sleeping[i]->wakeTick <= cpuTicks) {
@@ -1017,6 +1019,17 @@ void schedulerLoop() {
             // because those cores still ran an instruction this tick
             activeTicks += busy;
             idleTicks += config.numCpu - busy;
+
+            // make a new dummy process at the end of every batch-process-freq ticks, counted
+            // from when scheduler-start was typed. With a big batch-process-freq the cpu sits
+            // idle until the first one is made
+            if (generating) {
+                batchTicks++;
+                if (batchTicks >= config.batchFreq) {
+                    createProcess(nextBatchName(), randMemSize());
+                    batchTicks = 0;
+                }
+            }
 
             // refill right away so cores don't sit empty until the next tick
             fillIdleCores();
@@ -1101,6 +1114,8 @@ void printVmStat() {
     cout << "\n";
     cout << "Total memory: " << paint(to_string(config.maxOverallMem) + " bytes", YELLOW) << "\n";
     cout << "Used memory: " << paint(to_string(used) + " bytes", YELLOW) << "\n";
+    // the specs call used memory the total active memory used by processes
+    cout << "Active memory: " << paint(to_string(used) + " bytes", YELLOW) << "\n";
     cout << "Free memory: " << paint(to_string(config.maxOverallMem - used) + " bytes", YELLOW) << "\n";
     cout << "Idle cpu ticks: " << paint(to_string(idleTicks), YELLOW) << "\n";
     cout << "Active cpu ticks: " << paint(to_string(activeTicks), YELLOW) << "\n";
@@ -1342,7 +1357,11 @@ int main() {
             // scheduler-test is the name from MO1 and the one the quiz uses
             lock_guard<mutex> lock(mtx);
             if (generating) cout << paint("Scheduler is already generating processes", YELLOW) << "\n";
-            else { generating = true; cout << paint("Started generating processes", GREEN) << "\n"; }
+            else {
+                generating = true;
+                batchTicks = 0;
+                cout << paint("Started generating processes", GREEN) << "\n";
+            }
         } else if (cmd == "scheduler-stop") {
             lock_guard<mutex> lock(mtx);
             if (!generating) cout << paint("Scheduler is not generating processes", YELLOW) << "\n";
