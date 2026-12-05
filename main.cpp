@@ -914,9 +914,11 @@ void schedulerLoop() {
             // idle cores grab the next processes in line
             fillIdleCores();
 
+            int busy = 0;  // cores that had a process to run this tick
             for (int c = 0; c < config.numCpu; c++) {
                 Process* p = cores[c];
                 if (p == nullptr) continue;
+                busy++;
                 coreTicks[c]++;
 
                 // busy waiting, the process keeps the core but does nothing
@@ -945,10 +947,9 @@ void schedulerLoop() {
                 }
             }
 
-            // count the cores that worked and the ones that sat idle
-            int busy = 0;
-            for (Process* p : cores)
-                if (p != nullptr) busy++;
+            // count the cores that worked and the ones that sat idle. This uses the count from
+            // before the finished, sleeping and preempted processes were taken off their cores,
+            // because those cores still ran an instruction this tick
             activeTicks += busy;
             idleTicks += config.numCpu - busy;
 
