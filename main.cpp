@@ -242,6 +242,32 @@ bool isNumber(const string& s) {
     return true;
 }
 
+// Numbers bigger than this are capped. Every setting and value we use is far below it
+// (the biggest is 2^32 in config.txt, uint16 values get clamped to 65535 anyway)
+const long long NUMBER_CAP = 1000000000000LL;
+
+// Turns a string of digits into a number, false if it isn't a plain positive number.
+// stoll would crash the program on anything past 9223372036854775807, so we cap instead
+bool toNumber(const string& s, long long& out) {
+    if (!isNumber(s)) return false;
+    out = 0;
+    for (char c : s) {
+        out = out * 10 + (c - '0');
+        if (out > NUMBER_CAP) {
+            out = NUMBER_CAP;
+            break;
+        }
+    }
+    return true;
+}
+
+// Same as toNumber but for strings already checked to be numbers
+long long numberOf(const string& s) {
+    long long value = 0;
+    toNumber(s, value);
+    return value;
+}
+
 // Turns on color support in the Windows console
 void enableColors() {
 #ifdef _WIN32
@@ -298,17 +324,25 @@ bool loadConfig() {
         // take off the quotes around values like "rr"
         if (value.size() >= 2 && value.front() == '"') value = value.substr(1, value.size() - 2);
 
-        if (key == "num-cpu") config.numCpu = stoi(value);
-        else if (key == "scheduler") config.scheduler = value;
-        else if (key == "quantum-cycles") config.quantum = stoll(value);
-        else if (key == "batch-process-freq") config.batchFreq = stoll(value);
-        else if (key == "min-ins") config.minIns = stoll(value);
-        else if (key == "max-ins") config.maxIns = stoll(value);
-        else if (key == "delay-per-exec" || key == "delays-per-exec") config.delay = stoll(value);
-        else if (key == "max-overall-mem") config.maxOverallMem = stoll(value);
-        else if (key == "mem-per-frame") config.memPerFrame = stoll(value);
-        else if (key == "min-mem-per-proc") config.minMemPerProc = stoll(value);
-        else if (key == "max-mem-per-proc") config.maxMemPerProc = stoll(value);
+        if (key == "scheduler") {
+            config.scheduler = value;
+            continue;
+        }
+
+        // every other setting is a number, a bad value keeps the default
+        long long num = 0;
+        if (!toNumber(value, num)) continue;
+
+        if (key == "num-cpu") config.numCpu = (int)min(num, 128LL);
+        else if (key == "quantum-cycles") config.quantum = num;
+        else if (key == "batch-process-freq") config.batchFreq = num;
+        else if (key == "min-ins") config.minIns = num;
+        else if (key == "max-ins") config.maxIns = num;
+        else if (key == "delay-per-exec" || key == "delays-per-exec") config.delay = num;
+        else if (key == "max-overall-mem") config.maxOverallMem = num;
+        else if (key == "mem-per-frame") config.memPerFrame = num;
+        else if (key == "min-mem-per-proc") config.minMemPerProc = num;
+        else if (key == "max-mem-per-proc") config.maxMemPerProc = num;
     }
 
     // keep the values in their allowed ranges
@@ -501,7 +535,7 @@ bool getVar(Process* p, const string& name, long long& out) {
 // Reads a variable or a plain number
 bool readOperand(Process* p, const string& s, long long& out) {
     if (!s.empty() && isdigit((unsigned char)s[0])) {
-        out = stoll(s);
+        out = numberOf(s);
         return true;
     }
     return getVar(p, s, out);
@@ -655,14 +689,14 @@ void execute(Process* p, int coreId) {
         p->logs.push_back(paint("(" + timestamp() + ")", GRAY) + " " +
                           paint("Core:" + to_string(coreId), CYAN) + " \"" + msg + "\"");
     } else if (ins.type == "DECLARE") {
-        setVar(p, ins.args[0], stoll(ins.args[1]));
+        setVar(p, ins.args[0], numberOf(ins.args[1]));
     } else if (ins.type == "ADD" || ins.type == "SUBTRACT") {
         long long a = 0, b = 0;
         readOperand(p, ins.args[1], a);
         readOperand(p, ins.args[2], b);
         setVar(p, ins.args[0], ins.type == "ADD" ? a + b : a - b);
     } else if (ins.type == "SLEEP") {
-        p->wakeTick = cpuTicks + stoll(ins.args[0]);
+        p->wakeTick = cpuTicks + numberOf(ins.args[0]);
     } else if (ins.type == "READ") {
         // takes the value at the address and puts it in the variable
         int addr = 0;
@@ -1106,13 +1140,13 @@ int main() {
             ss >> sizeText;
             if (name.empty() || sizeText.empty() || !isNumber(sizeText)) {
                 cout << paint("Usage: screen -s <process name> <process memory size>", RED) << "\n";
-            } else if (!validMemSize(stoll(sizeText))) {
+            } else if (!validMemSize(numberOf(sizeText))) {
                 cout << paint("invalid memory allocation", RED) << "\n";
             } else {
                 Process* p = nullptr;
                 {
                     lock_guard<mutex> lock(mtx);
-                    if (findProcess(name) == nullptr) p = createProcess(name, stoll(sizeText));
+                    if (findProcess(name) == nullptr) p = createProcess(name, numberOf(sizeText));
                 }
                 if (p == nullptr) cout << paint("Process " + name + " already exists", RED) << "\n";
                 else openScreen(p);
@@ -1129,13 +1163,13 @@ int main() {
             vector<Instruction> code;
             if (name.empty() || sizeText.empty() || !isNumber(sizeText) || !parseInstructions(rest, code)) {
                 cout << paint("invalid command", RED) << "\n";
-            } else if (!validMemSize(stoll(sizeText))) {
+            } else if (!validMemSize(numberOf(sizeText))) {
                 cout << paint("invalid memory allocation", RED) << "\n";
             } else {
                 Process* p = nullptr;
                 {
                     lock_guard<mutex> lock(mtx);
-                    if (findProcess(name) == nullptr) p = createUserProcess(name, stoll(sizeText), code);
+                    if (findProcess(name) == nullptr) p = createUserProcess(name, numberOf(sizeText), code);
                 }
                 if (p == nullptr) cout << paint("Process " + name + " already exists", RED) << "\n";
                 else openScreen(p);
