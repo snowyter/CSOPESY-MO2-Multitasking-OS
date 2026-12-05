@@ -118,7 +118,7 @@ struct Process {
 
     // memory of this process
     long long memSize = 0;      // bytes the process asked for
-    int pageCount = 0;          // memSize / mem-per-frame
+    int pageCount = 0;          // memSize / mem-per-frame, rounded up
     vector<PageEntry> pageTable;  // one entry per page
     map<string, int> vars;      // variable name -> slot in the symbol table
 };
