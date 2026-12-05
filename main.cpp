@@ -51,6 +51,10 @@ const string BACKING_FILE = "csopesy-backing-store.txt";
 const int SYMBOL_TABLE_BYTES = 64;
 const int MAX_VARIABLES = 32;
 
+// every memory size in the specs is a power of 2 from 2^6 to 2^16 bytes
+const long long MIN_PROCESS_MEM = 64;
+const long long MAX_PROCESS_MEM = 65536;
+
 // Settings loaded from config.txt
 struct Config {
     int numCpu = 4;
@@ -310,7 +314,7 @@ void printHeader() {
 
 // Memory sizes must be a power of 2 between 64 bytes and 65536 bytes
 bool validMemSize(long long size) {
-    if (size < 64 || size > 65536) return false;
+    if (size < MIN_PROCESS_MEM || size > MAX_PROCESS_MEM) return false;
     return (size & (size - 1)) == 0;
 }
 
@@ -1154,9 +1158,20 @@ int main() {
         } else if (cmd == "screen" && flag == "-c") {
             // the instructions are the rest of the line, inside quotes
             string sizeText, rest;
-            ss >> sizeText;
             getline(ss, rest);
             rest = trim(rest);
+            if (!rest.empty() && rest.front() == '"') {
+                // no memory size given, like the examples in the specs:
+                // screen -c process2 "DECLARE varA 10; ..."
+                // the process gets 65536 bytes, the largest size the specs allow, so every
+                // address from 0x0 to 0xFFFF is valid (like 0x500 in the specs' example)
+                sizeText = to_string(MAX_PROCESS_MEM);
+            } else {
+                // screen -c process2 256 "DECLARE varA 10; ..."
+                size_t space = rest.find_first_of(" \t");
+                sizeText = rest.substr(0, space);
+                rest = (space == string::npos) ? "" : trim(rest.substr(space));
+            }
             if (rest.size() >= 2 && rest.front() == '"' && rest.back() == '"')
                 rest = rest.substr(1, rest.size() - 2);
 

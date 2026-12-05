@@ -30,6 +30,7 @@ Main menu commands:
   initialize                       reads config.txt and starts the CPU scheduler
   screen -s <name> <size>          makes a process with that much memory and opens its screen
   screen -c <name> <size> "<ins>"  makes a process that runs the instructions you type
+                                   (<size> is optional, it uses 65536 if left out)
   screen -r <name>                 reopens the screen of a process that hasn't finished
   screen -ls                       shows CPU utilization and running/finished processes
   scheduler-start                  starts making dummy processes every batch-process-freq ticks
@@ -56,7 +57,12 @@ Process instructions:
   FOR is only used by the dummy processes from scheduler-start
 
 screen -c example (the instructions are separated by semicolons, 1 to 50 of them):
-  screen -c process2 256 "DECLARE varA 10; DECLARE varB 5; ADD varA varA varB; WRITE 0x500 varA; READ varC 0x500; PRINT(\"Result: \" + varC)"
+  screen -c process2 2048 "DECLARE varA 10; DECLARE varB 5; ADD varA varA varB; WRITE 0x500 varA; READ varC 0x500; PRINT(\"Result: \" + varC)"
+  screen -c process2 "DECLARE varA 10; DECLARE varB 5; ADD varA varA varB; WRITE 0x500 varA; READ varC 0x500; PRINT(\"Result: \" + varC)"
+  Both print "Result: 15". The second one has no size, so it gets 65536 bytes, the
+  largest size the specs allow, and every address from 0x0 to 0xFFFF is valid.
+  With a size below 2048 the process shuts down with a memory access violation, because
+  0x500 (1280) is outside its memory
 
 Memory:
   - a process memory size must be a power of 2 from 64 to 65536 bytes, otherwise
