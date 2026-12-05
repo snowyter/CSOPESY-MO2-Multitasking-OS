@@ -136,6 +136,7 @@ vector<Frame> frames;                       // says which page each frame holds
 deque<int> freeFrames;                      // free-frame list, used as a queue
 deque<int> loadOrder;                       // used frames in the order they were loaded, for FIFO
 map<string, vector<uint8_t>> backingStore;  // pages saved in csopesy-backing-store.txt
+bool backingStoreChanged = false;           // the file gets written again at the end of the tick
 long long pagesIn = 0;
 long long pagesOut = 0;
 
@@ -381,17 +382,39 @@ string pageKey(Process* p, int page) {
     return p->name + ":page" + to_string(page);
 }
 
-// Saves every page of the backing store to csopesy-backing-store.txt
-void saveBackingStore() {
-    ofstream out(BACKING_FILE);
+// Builds the text of csopesy-backing-store.txt from the pages in the backing store
+string backingStoreText() {
+    stringstream out;
     out << "csopesy backing store\n";
     out << "page size: " << config.memPerFrame << " bytes\n";
     out << "pages: " << backingStore.size() << "\n";
-    for (map<string, vector<uint8_t>>::iterator it = backingStore.begin(); it != backingStore.end(); ++it) {
-        out << it->first << " |";
-        for (uint8_t b : it->second) out << " " << hexByte(b);
-        out << "\n";
+    // go through the processes in the order they were made, and their pages in order,
+    // so the file reads p01:page0, p01:page1, ... instead of alphabetical order
+    for (Process* p : processes) {
+        if (p->finished) continue;  // its pages were already taken out of the backing store
+        for (int i = 0; i < p->pageCount; i++) {
+            map<string, vector<uint8_t>>::iterator it = backingStore.find(pageKey(p, i));
+            if (it == backingStore.end()) continue;
+            out << it->first << " |";
+            // a page with nothing written to it is shortened so the file stays small
+            bool allZeros = true;
+            for (uint8_t b : it->second)
+                if (b != 0) allZeros = false;
+            if (allZeros) {
+                out << " all zeros\n";
+                continue;
+            }
+            for (uint8_t b : it->second) out << " " << hexByte(b);
+            out << "\n";
+        }
     }
+    return out.str();
+}
+
+// Writes the backing store text to csopesy-backing-store.txt
+void writeBackingStore(const string& text) {
+    ofstream out(BACKING_FILE);
+    out << text;
 }
 
 // Finds the frame a page is in, -1 if the page is not in memory
@@ -421,7 +444,7 @@ int pickFrame() {
             vector<uint8_t> bytes(physical.begin() + victim * config.memPerFrame,
                                   physical.begin() + (victim + 1) * config.memPerFrame);
             backingStore[pageKey(owner, frames[victim].page)] = bytes;
-            saveBackingStore();
+            backingStoreChanged = true;
         }
         entry.valid = false;
         entry.dirty = false;
@@ -436,10 +459,12 @@ int pickFrame() {
 // Page fault: brings a page from the backing store into a frame
 int pageFault(Process* p, int page) {
     int f = pickFrame();
+    vector<uint8_t>::iterator start = physical.begin() + f * config.memPerFrame;
+
+    // bring the page from the backing store into the frame
     vector<uint8_t>& bytes = backingStore[pageKey(p, page)];
     bytes.resize(config.memPerFrame, 0);
-
-    copy(bytes.begin(), bytes.end(), physical.begin() + f * config.memPerFrame);
+    copy(bytes.begin(), bytes.end(), start);
     frames[f].pid = p->id;
     frames[f].page = page;
     loadOrder.push_back(f);
@@ -504,8 +529,8 @@ void freeProcessMemory(Process* p) {
         entry.valid = false;
         entry.frame = -1;
     }
-    for (int i = 0; i < p->pageCount; i++) backingStore.erase(pageKey(p, i));
-    saveBackingStore();
+    for (int i = 0; i < p->pageCount; i++)
+        if (backingStore.erase(pageKey(p, i)) > 0) backingStoreChanged = true;
 }
 
 // Finds the slot of a variable, or takes the next free one
@@ -623,10 +648,12 @@ Process* newProcess(const string& name, long long memSize) {
     // round up so a process smaller than a frame still gets one page
     // (the unused part of that page is internal fragmentation)
     p->pageCount = (int)((memSize + config.memPerFrame - 1) / config.memPerFrame);
+    // every page starts invalid, nothing is loaded until the process touches it (demand paging).
+    // all the pages start in the backing store, so a page fault always brings the page from there
     p->pageTable.assign(p->pageCount, PageEntry());
     for (int i = 0; i < p->pageCount; i++)
         backingStore[pageKey(p, i)] = vector<uint8_t>(config.memPerFrame, 0);
-    saveBackingStore();
+    backingStoreChanged = true;
 
     processes.push_back(p);
     byId[p->id] = p;
@@ -863,7 +890,10 @@ void fillIdleCores() {
 
 // Background loop that ticks the cpu and runs the processes on each core
 void schedulerLoop() {
+    chrono::steady_clock::time_point nextTick = chrono::steady_clock::now();
     while (running) {
+        string backingText;  // filled in when the backing store file needs to be written
+        bool writeBacking = false;
         {
             lock_guard<mutex> lock(mtx);
 
@@ -926,8 +956,26 @@ void schedulerLoop() {
             fillIdleCores();
 
             cpuTicks++;
+
+            // the backing store file is written at most once per tick instead of after
+            // every page out, and only if a page actually went in or out of it
+            if (backingStoreChanged) {
+                backingText = backingStoreText();
+                backingStoreChanged = false;
+                writeBacking = true;
+            }
         }
-        this_thread::sleep_for(chrono::milliseconds(TICK_MS));
+
+        // writing the file happens after letting go of the lock, so the commands typed
+        // in the main menu don't have to wait for it
+        if (writeBacking) writeBackingStore(backingText);
+
+        // wait for the start of the next tick. The time spent doing the tick counts toward
+        // the TICK_MS, so the ticks stay on schedule even when there is a lot of work
+        nextTick += chrono::milliseconds(TICK_MS);
+        chrono::steady_clock::time_point now = chrono::steady_clock::now();
+        if (nextTick < now) nextTick = now;  // fell behind, don't rush to catch up
+        this_thread::sleep_until(nextTick);
     }
 }
 
@@ -1128,7 +1176,7 @@ int main() {
                 loadOrder.clear();
                 for (int f = 0; f < (int)frames.size(); f++) freeFrames.push_back(f);
                 backingStore.clear();
-                saveBackingStore();
+                writeBackingStore(backingStoreText());  // the scheduler thread isn't running yet
                 initialized = true;
                 schedulerThread = thread(schedulerLoop);
                 cout << paint("Initialized with " + to_string(config.numCpu) + " CPU(s) using " +
