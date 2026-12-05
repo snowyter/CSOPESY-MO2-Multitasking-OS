@@ -582,7 +582,9 @@ Process* newProcess(const string& name, long long memSize) {
     p->createdAt = timestamp();
 
     p->memSize = memSize;
-    p->pageCount = (int)(memSize / config.memPerFrame);
+    // round up so a process smaller than a frame still gets one page
+    // (the unused part of that page is internal fragmentation)
+    p->pageCount = (int)((memSize + config.memPerFrame - 1) / config.memPerFrame);
     p->pageTable.assign(p->pageCount, PageEntry());
     for (int i = 0; i < p->pageCount; i++)
         backingStore[pageKey(p, i)] = vector<uint8_t>(config.memPerFrame, 0);
