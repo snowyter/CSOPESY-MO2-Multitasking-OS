@@ -101,5 +101,5 @@ Notes:
   - FOR loops are unrolled into a flat instruction list when a process is created
   - csopesy-backing-store.txt lists every page of every process that is still
     running. A page with nothing written to it is shown as "all zeros" to keep the
-    file small. The file is updated at the end of every tick in which the backing
-    store changed (at most once per tick)
+    file small. The file is updated at the end of a tick when the backing store
+    changed, at most once every 100 ms of real time (BACKING_WRITE_MS in main.cpp)

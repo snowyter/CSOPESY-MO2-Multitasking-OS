@@ -30,6 +30,9 @@ using namespace std;
 // how long one cpu tick lasts in real time (milliseconds)
 const int TICK_MS = 100;
 
+// how often the backing store file can be written, in real time (milliseconds)
+const int BACKING_WRITE_MS = 100;
+
 // console color codes
 const string RESET = "\033[0m";
 const string RED = "\033[91m";
@@ -952,6 +955,7 @@ void fillIdleCores() {
 // Background loop that ticks the cpu and runs the processes on each core
 void schedulerLoop() {
     chrono::steady_clock::time_point nextTick = chrono::steady_clock::now();
+    chrono::steady_clock::time_point lastBackingWrite = nextTick;
     while (running) {
         string backingText;  // filled in when the backing store file needs to be written
         bool writeBacking = false;
@@ -1019,12 +1023,15 @@ void schedulerLoop() {
 
             cpuTicks++;
 
-            // the backing store file is written at most once per tick instead of after
-            // every page out, and only if a page actually went in or out of it
-            if (backingStoreChanged) {
+            // the backing store file is written at most once every BACKING_WRITE_MS of real
+            // time instead of after every page out, and only if the backing store changed.
+            // Writing it every tick would slow the ticks down when there are a lot of pages
+            chrono::steady_clock::time_point now = chrono::steady_clock::now();
+            if (backingStoreChanged && now - lastBackingWrite >= chrono::milliseconds(BACKING_WRITE_MS)) {
                 backingText = backingStoreText();
                 backingStoreChanged = false;
                 writeBacking = true;
+                lastBackingWrite = now;
             }
         }
 
